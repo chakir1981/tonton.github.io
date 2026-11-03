@@ -731,9 +731,25 @@ def _epg_cache_path():
 
 
 def _epg_prog_re():
+    """v3.7.30 : capture AUSSI le suffixe de fuseau de start/stop (« +0100 »…).
+    Mesuré le 04/11/2026 : les chaînes du fichier mélangent +0100 et +0000,
+    l'heure RÉELLE d'un programme = chiffres lus MOINS le décalage indiqué."""
     return re.compile(
-        u'<programme channel="([^"]+)" start="([0-9]{14})[^"]*" '
-        u'stop="([0-9]{14})[^"]*">\\s*<title[^>]*>([^<]+)</title>', re.S)
+        u'<programme channel="([^"]+)" start="([0-9]{14})([^"]*)" '
+        u'stop="([0-9]{14})([^"]*)">\\s*<title[^>]*>([^<]+)</title>', re.S)
+
+
+def _epg_tz_ms(sfx):
+    """Suffixe de fuseau XMLTV (« +0100 », « -0500 »…) -> décalage en ms
+    (heure réelle = chiffres lus - décalage). 0 si absent ou illisible."""
+    try:
+        m = re.search(u'([+-])([0-9]{2})([0-9]{2})', sfx or u'')
+        if not m:
+            return 0
+        sg = -1 if m.group(1) == u'-' else 1
+        return sg * (int(m.group(2)) * 3600 + int(m.group(3)) * 60) * 1000
+    except Exception:
+        return 0
 
 
 def _epg_ms(s):
@@ -750,28 +766,34 @@ def _epg_ms(s):
         return 0
 
 
-def _epg_build_cache():
+def _epg_build_cache(force=False):
     """Télécharge la grille FR du jour (5 Mo gz), n'en garde que les programmes
     des chaînes sportives FR cibles (~1 700), écrit un JSON léger dans le
-    profil : {'_date': 'AAAA-MM-JJ', 'progs': [[début, fin, chaîne, titre], …]}.
-    Panne réseau ou XML cassé -> cache conservé, exception silencieuse."""
+    profil : {'_date': 'AAAA-MM-JJ', '_v': 2,
+              'progs': [[début_réel, fin_réelle, chaîne, titre_norm, titre], …]}.
+    v3.7.30 : '_v' 2 — heures RÉELLES (suffixe de fuseau retiré, mesuré :
+    mélange +0100/+0000) et TITRE BRUT en 5e champ pour les fiches
+    « retransmissions FR » (B7). Un cache v1 (versions antérieures) reste
+    valable pour B6 ; force=True réécrit aujourd'hui (B7). Panne réseau ou
+    XML cassé -> cache conservé, exception silencieuse."""
     import gzip as _gzip
     p = _epg_cache_path()
     today = _epg_today()
-    try:
-        if xbmcvfs.exists(p):
-            f = xbmcvfs.File(p)
-            try:
-                raw = f.read()
-                if isinstance(raw, bytes):
-                    raw = raw.decode('utf-8', 'replace')
-                old = json.loads(raw)
-            finally:
-                f.close()
-            if isinstance(old, dict) and old.get('_date') == today:
-                return old
-    except Exception:
-        pass
+    if not force:
+        try:
+            if xbmcvfs.exists(p):
+                f = xbmcvfs.File(p)
+                try:
+                    raw = f.read()
+                    if isinstance(raw, bytes):
+                        raw = raw.decode('utf-8', 'replace')
+                    old = json.loads(raw)
+                finally:
+                    f.close()
+                if isinstance(old, dict) and old.get('_date') == today:
+                    return old
+        except Exception:
+            pass
     raw = None
     try:
         r = requests.get(EPG_FR_URL, timeout=60)
@@ -792,13 +814,16 @@ def _epg_build_cache():
                 names[cid] = (mm.group(1).replace(u'&apos;', u"'")
                               .replace(u'&amp;', u'&'))
     progs = []
-    for cid, st, sp, ti in _epg_prog_re().findall(txt):
+    for cid, st, stz, sp, spz, ti in _epg_prog_re().findall(txt):
         if cid in names:
-            progs.append([_epg_ms(st), _epg_ms(sp), names[cid], _norm_txt(ti)])
+            # v3.7.30 — heures RÉELLES (suffixe de fuseau retiré) + titre brut
+            tz = _epg_tz_ms(stz)
+            progs.append([_epg_ms(st) - tz, _epg_ms(sp) - tz,
+                          names[cid], _norm_txt(ti), ti])
     if not progs:
         log_info('epg fr: aucune chaîne cible reconnue (format changé ?)')
         return None
-    data = {'_date': today, 'progs': progs[:4000]}
+    data = {'_date': today, '_v': 2, 'progs': progs[:4000]}
     try:
         f = xbmcvfs.File(p, 'w')
         f.write(six.ensure_binary(json.dumps(data), encoding='utf-8'))
@@ -844,7 +869,8 @@ def _epg_map(matches):
             except Exception:
                 st = 0
             chans = []
-            for s, e, cn, tn in progs:
+            for prog in progs:               # v3.7.30 : ligne à 4 ou 5 champs
+                s, e, cn, tn = prog[0], prog[1], prog[2], prog[3]
                 if st and not (s - 5400e3 <= st <= e + 5400e3):
                     continue
                 if all(w in tn for w in ta) and all(w in tn for w in tb):
@@ -883,6 +909,289 @@ def _epg_channels_for(event):
     except Exception:
         pass
     return []
+
+
+# ---------------------------------------------------------------------------
+# v3.7.30 (B7 bêta) — FICHES « RETRANSMISSIONS FR »
+#   Paramètres > Expérimental (bêta) > « Ajouter les retransmissions FR
+#   absentes de la grille » (désactivé par défaut). À partir de LA MÊME
+#   grille TV publique que B6 (aucun téléchargement de plus), l'add-on
+#   ajoute dans la liste des matchs les retransmissions des chaînes FR
+#   cibles qui ne figurent PAS dans la grille du guide : Top 14 / Pro D2
+#   sur Canal+ Sport, Premier League sur Canal+ Foot, Ligue des Champions
+#   multichaînes Canal+ Live 1-19, NBA / Euroligue sur beIN, UFC sur RMC
+#   Sport… Chaque fiche est un match SANS AUCUN LIEN (chaînes à links
+#   vides, langue FR) : son ouverture réutilise UNIQUEMENT les mécanismes
+#   existants — liens du guide de ces mêmes chaînes (rattachement 3.7.25)
+#   et chaînes de « Ma playlist » (3.7.28). Rien d'autre n'est ajouté :
+#   verrous intacts (menu 4 entrées, AUCUN lien ajouté, inputstream intact).
+# ---------------------------------------------------------------------------
+
+
+def _beta_epg_extra():
+    """Réglage BÊTA B7 — fiches « retransmissions FR » (désactivé par défaut)."""
+    try:
+        return (ADDON.getSetting('beta_epg_extra') or 'false').lower() == 'true'
+    except Exception:
+        return False
+
+
+_EPG_FICH_PREFIX_RE = re.compile(
+    r'^\s*(?:a\s+venir|termin\w*|en\s+direct|rediff(?:usion)?)\s*:\s*', re.I)
+_EPG_FICH_SPORT_RE = re.compile(r'^\s*([^:/]{3,40}?)\s*:\s+(.+)$', re.S)
+_EPG_FICH_SPLIT_RE = re.compile(r'\s+(?:vs\.?|-|/|contre)\s+', re.I)
+_EPG_FICH_JUNK_RE = re.compile(
+    r'(?i)resume|résumé|avant.?match|apres.?match|après.?match|highlights|'
+    r'magazine|journal|poker|awards|academy|best.?of|top.?but|legend|classic|'
+    r'replay|rediff|documentaire|interview|conf(é|e)rence|deb(ï|ii|ie|at)|'
+    r'meilleur|f(é|e)minin\b|multisports?\b.*sans|club.?tv')
+_EPG_FICH_NOTTEAM_RE = re.compile(
+    r'(?i)^(?:edition|editions|toutes|toute|region|regions|ici|okoo|duel|duo|'
+    r'journal|tele|television|info|infos|meteo|serie|series|film|cinema|'
+    r'episode|saison|document|reportage|magazine|emission|jeu|jeux|dessin|'
+    r'anime|animes|enfants|enfant|heures?|coupe|tour|prix|grand|multi|'
+    r'direct|integral|integrale|semaine|soir|matin|week|end|weekend|prime|'
+    r'exposition|concert|gala|classement|bourse)$')
+# Anti-doublon : un match présent dans la grille (à ±48 h près) ne donne
+# JAMAIS de fiche — ses slots EPG suivants (rediffusions du lendemain
+# comprises, mesuré à +26 h sur Canal+ Foot) ne sont pas des nouveautés.
+_EPG_EXTRA_WINDOW = 48 * 3600e3
+
+
+def _epg_match_like(title):
+    """Titre de programme « Équipe A / Équipe B » crédible ?
+    -> (sport, équipe A, équipe B, préfixe_avenir_ou_pas) ou None.
+    Le séparateur d'équipes DOIT être entouré d'espaces (« A / B »,
+    « A - B », « A vs B ») : les tirets internes (« Paris-Roubaix »,
+    « Spa-Francorchamps ») ne séparent PAS des équipes — plus de faux
+    positifs cyclisme / cinéma. Préfixes « A venir : » et « Terminé : »
+    retirés (le booléen sert à préférer un slot sans préfixe) ; préfixe
+    « Sport : » (« Basket-ball : … ») renvoyé à part."""
+    t = six.ensure_text(title or u'', encoding='utf-8', errors='replace')
+    if not t:
+        return None
+    pref = bool(_EPG_FICH_PREFIX_RE.match(t))
+    t = _EPG_FICH_PREFIX_RE.sub(u'', t).strip()
+    if not t:
+        return None
+    sport = u''
+    m = _EPG_FICH_SPORT_RE.match(t)
+    if m:
+        sport, t = m.group(1).strip(), m.group(2).strip()
+    if not t or _EPG_FICH_JUNK_RE.search(t):
+        return None
+    parts = [p.strip() for p in _EPG_FICH_SPLIT_RE.split(t) if p.strip()]
+    if len(parts) < 2:
+        return None
+    if len(parts) > 2:
+        extra = u' '.join(parts[:-2])
+        if extra:
+            sport = (sport + u' — ' + extra) if sport else extra
+    sides = []
+    for b in parts[-2:]:
+        words = b.split()
+        if not words or len(words) > 4:
+            return None
+        toks = [w for w in _norm_txt(b).split() if len(w) >= 3]
+        if not toks or any(_EPG_FICH_NOTTEAM_RE.match(w) for w in toks):
+            return None
+        sides.append((b, toks))
+    if sides[0][1] == sides[1][1]:
+        return None
+    return (sport, sides[0][0], sides[1][0], pref)
+
+
+def _epg_extra_build(data, matches):
+    """Fiches « retransmissions FR » (B7 bêta) : programmes de matchs des
+    chaînes FR cibles qui ne correspondent à AUCUN match de la grille du
+    guide. Anti-doublon à deux sens : toutes les équipes du match du guide
+    dans le titre, OU recouvrement de tokens équipe à équipe à ±48 h — les
+    rediffusions d'un match déjà dans la grille ne donnent pas de fiche.
+    Une fiche par paire d'équipes (slot sans préfixe de préférence),
+    chaînes fusionnées et ramenées au vocabulaire de la grille quand c'est
+    le même canal. -> matchs synthétiques SANS AUCUN LIEN (links vides)."""
+    progs = data.get('progs') or []
+    if not progs:
+        return []
+    try:
+        if six.PY2:
+            now_ms = time.mktime(datetime.now().timetuple()) * 1000
+        else:
+            now_ms = datetime.now().timestamp() * 1000
+    except Exception:
+        return []
+    grid = []
+    ch_names = {}
+    for m in matches[:400]:
+        try:
+            if not isinstance(m, dict):
+                continue
+            for c in (m.get('channels') or []):
+                try:
+                    if isinstance(c, dict):
+                        nm = six.ensure_text(c.get('name') or u'',
+                                             encoding='utf-8',
+                                             errors='replace').strip()
+                        if nm:
+                            k = _norm_txt(nm)
+                            if k and k not in ch_names:
+                                ch_names[k] = nm
+                except Exception:
+                    continue
+            t1, t2 = m.get('team1') or u'', m.get('team2') or u''
+            if not (t1 and t2):
+                continue
+            ga, gb = set(_team_tokens(t1)), set(_team_tokens(t2))
+            if not (ga and gb):
+                continue
+            st = m.get('startTimestamp') or 0
+            try:
+                st = float(st)
+                if st < 1e11:
+                    st *= 1000.0
+            except Exception:
+                st = 0
+            grid.append((ga, gb, st))
+        except Exception:
+            continue
+
+    def ch_grid_name(nm):
+        """Nom EPG -> nom de la grille quand c'est le même canal (clé
+        normalisée exacte, ou la grille ajoute un suffixe : « beIN SPORTS 1 »
+        -> « beIN Sports 1 France » — extension la plus courte gagnante).
+        Sinon le nom EPG est gardé tel quel."""
+        k = _norm_txt(nm)
+        if k in ch_names:
+            return ch_names[k]
+        best = None
+        for gk, gn in ch_names.items():
+            if gk.startswith(k + u' '):
+                if best is None or len(gk) < len(best[0]):
+                    best = (gk, gn)
+        return best[1] if best else nm
+
+    seen = set()
+    fiches = {}
+    for prog in progs:
+        try:
+            s, e, cn = prog[0], prog[1], prog[2]
+            raw = prog[4] if len(prog) > 4 else u''
+            if not raw or not isinstance(raw, six.string_types) or e <= now_ms:
+                continue
+            key0 = (_norm_txt(cn) + u'|' + _norm_txt(raw[:90]),
+                    int(s // 1800e3))
+            if key0 in seen:
+                continue
+            seen.add(key0)
+            mt = _epg_match_like(raw)
+            if not mt:
+                continue
+            _sport, ta, tb, pref = mt
+            wa, wb = set(_team_tokens(ta)), set(_team_tokens(tb))
+            if not (wa and wb):
+                continue
+            hit = False
+            for ga, gb, gs in grid:
+                if gs and not (s - _EPG_EXTRA_WINDOW <= gs <= e + _EPG_EXTRA_WINDOW):
+                    continue
+                if ((wa & ga) and (wb & gb)) or ((wa & gb) and (wb & ga)):
+                    hit = True
+                    break
+            if hit:
+                continue
+            pair = u'|'.join((u' '.join(sorted(wa)), u' '.join(sorted(wb))))
+            cur = fiches.get(pair)
+            if cur is None:
+                fiches[pair] = {'any': (s, e), 'clean': None if pref else (s, e),
+                                'chans': {cn: True}, 'ta': ta, 'tb': tb,
+                                'sport': _sport}
+            else:
+                cur['chans'][cn] = True
+                if s < cur['any'][0]:
+                    cur['any'] = (s, e)
+                if not pref and (cur['clean'] is None or s < cur['clean'][0]):
+                    cur['clean'] = (s, e)
+        except Exception:
+            continue
+    out = []
+    for pair in sorted(fiches,
+                       key=lambda k: (fiches[k]['clean'] or fiches[k]['any'])[0]):
+        f = fiches[pair]
+        slot = f['clean'] or f['any']
+        if slot[1] <= now_ms:
+            continue
+        dur = int(max(30.0, min(240.0, (slot[1] - slot[0]) / 60000.0)))
+        chans, done = [], set()
+        for nm in sorted(f['chans']):
+            gn = ch_grid_name(nm)
+            if gn in done:
+                continue
+            done.add(gn)
+            chans.append({'name': gn, 'language': u'FR', 'links': [],
+                          'oldLinks': []})
+        out.append({'team1': f['ta'], 'team2': f['tb'],
+                    'startTimestamp': slot[0], 'duration': dur,
+                    'sport': f['sport'] or u'Sport',
+                    'league': u'Grille TV FR (information)',
+                    'channels': chans[:6], '_epg_extra': True})
+    return out[:80]
+
+
+def _epg_extra_ready():
+    """Cache grille TV du jour version 2 (heures réelles + titres bruts)
+    pour les fiches ; lance la construction en ARRIÈRE-PLAN si absent,
+    périmé ou encore en v1 (au plus 1 essai / 15 min via fastcache).
+    None tant que rien n'est prêt — la liste ne bloque JAMAIS."""
+    try:
+        p = _epg_cache_path()
+        data = None
+        if xbmcvfs.exists(p):
+            f = xbmcvfs.File(p)
+            try:
+                raw = f.read()
+                if isinstance(raw, bytes):
+                    raw = raw.decode('utf-8', 'replace')
+                data = json.loads(raw)
+            finally:
+                f.close()
+        if (isinstance(data, dict) and data.get('_date') == _epg_today()
+                and data.get('_v') == 2):
+            return data
+        if fastcache is None:
+            return None
+        if fastcache.fresh('epgfr:extra:bg', 900):
+            return None              # un essai déjà lancé récemment
+        fastcache.fset('epgfr:extra:bg', {'d': _epg_today()})
+        fastcache.flush()
+        force = isinstance(data, dict)   # cache du jour en v1 -> réécrire
+        threading.Thread(target=_epg_build_cache, kwargs={'force': force},
+                         daemon=True).start()
+    except Exception as e:
+        log_info('epg extra ready: {0!r}'.format(e))
+    return None
+
+
+def _epg_extra_inject(matches):
+    """Ajoute les fiches « retransmissions FR » (B7 bêta) à la liste des
+    matchs du guide. La grille TV du jour se prépare en ARRIÈRE-PLAN :
+    tant qu'elle n'est pas prête, la liste est renvoyée telle quelle.
+    Le résultat est mémoïsé 30 min (aucun calcul lourd à chaque navigation)."""
+    try:
+        if fastcache is not None:
+            memo = fastcache.fget('epgfr:fiches', 1800)
+            if isinstance(memo, list) and memo:
+                return matches + memo
+        data = _epg_extra_ready()
+        if not data:
+            return matches
+        fiches = _epg_extra_build(data, matches)
+        if fastcache is not None:
+            fastcache.fset('epgfr:fiches', fiches or [])
+            fastcache.flush()
+        return matches + fiches if fiches else matches
+    except Exception as e:
+        log_info('epg extra inject: {0!r}'.format(e))
+        return matches
 
 
 # ---------------------------------------------------------------------------
@@ -1206,6 +1515,19 @@ def get_events(url):  # 5
         except Exception:
             pass
 
+    # v3.7.30 (B7 bêta) — fiches « retransmissions FR » : matchs des chaînes
+    # FR cibles de la grille TV publique ABSENTS de la grille du guide (Top
+    # 14, Premier League, NBA…). Information seule : les chaînes des fiches
+    # ne portent AUCUN lien ; l'ouverture réutilise les liens du guide de
+    # ces chaînes (3.7.25) et « Ma playlist » (3.7.28). Préparation en
+    # ARRIÈRE-PLAN (téléchargement partagé avec B6) : fiches visibles aux
+    # ouvertures suivantes, la liste ne bloque JAMAIS.
+    if _beta_epg_extra():
+        try:
+            matches = _epg_extra_inject(matches)
+        except Exception:
+            pass
+
     # matches = re.findall('''null\,(\{"(?:matches|customNotFoundMessage).+?)\]\}\]n''', events, re.DOTALL)[0]
     # pattern = r'("matches"\s*\:\s*\[.+?])}]}]n"'
     # pattern = r'"matches"\s*\:\s*(\[.+?])}]]}]n'
@@ -1303,6 +1625,10 @@ def get_events(url):  # 5
         ftime_s = u'[COLOR cyan]{}[/COLOR]'.format(ftime)
         name = u'{0} [COLOR {1}][B]{2}[/B][/COLOR]{3}{4}'.format(
             ftime_s, m_color, event, state, cnt)
+        # v3.7.30 (B7 bêta) — fiche « retransmissions FR » : marque discrète
+        # « · TV » pour la distinguer des matchs de la grille du guide.
+        if match.get('_epg_extra'):
+            name += u' [COLOR dodgerblue]· TV[/COLOR]'
 
         # fiche du match (infoLabels) — texte brut, sans balises Kodi
         plot = []
@@ -1312,6 +1638,14 @@ def get_events(url):  # 5
             plot.append(sport)
         plot.append(u'Début : {0}{1}'.format(_plain(ftime),
                                              u' — en direct' if is_live else u''))
+        # v3.7.30 (B7 bêta) — précision honnête dans la fiche : les chaînes
+        # listées ne portent AUCUN lien du guide pour CE match ; la lecture
+        # passe par les flux du guide de ces chaînes (3.7.25) ou Ma playlist.
+        if match.get('_epg_extra'):
+            plot.append(u'Retransmission repérée dans la grille TV FR '
+                        u'(information) : la lecture passe par les flux du '
+                        u'guide de ces chaînes ou par Ma playlist si '
+                        u'disponibles.')
         chan_names = []
         for ch in (channels or [])[:6]:
             try:
@@ -3141,6 +3475,15 @@ def router(paramstring):
                 _mp = _os.path.join(ADDON_DATA, 'mypl.json')
                 if _os.path.exists(_mp):
                     _os.remove(_mp)
+            except Exception:
+                pass
+            # v3.7.30 — le cache grille TV FR (bêtas B6/B7) fait partie
+            # des données : « Vider les données » le supprime aussi.
+            try:
+                import os as _os
+                _ep = _os.path.join(ADDON_DATA, 'epg_fr.json')
+                if _os.path.exists(_ep):
+                    _os.remove(_ep)
             except Exception:
                 pass
             # v3.7.26 — dossier logos/ des anciennes versions (≤ 3.7.25)
