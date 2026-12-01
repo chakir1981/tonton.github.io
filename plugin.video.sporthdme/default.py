@@ -2253,6 +2253,68 @@ def xbmc_curl_encode(url, headers):
     return "{}|{}".format(url, urlencode(headers))
 
 
+# v3.7.32 — note du motif du dernier échec de sonde (voir _probe_master) :
+# 404 = diffusion pas encore publiée côté CDN, 403 = lecture refusée. Permet
+# à resolve2 d'afficher un message honnête au lieu d'un échec sec, et de
+# ne PAS faire la bascule automatique sur un 404 (tous les liens du match
+# répondent pareil tant que le flux n'est pas publié).
+_RES_NOTE = {'code': None}
+
+
+def _probe_master(stream_url, timeout=5):
+    """v3.7.32 — sonde le master HLS AVANT de le remettre à Kodi, avec les
+    en-têtes du pipe « url|Referer=…&User-Agent=… » (convention Kodi). Un
+    miroir peut se résoudre puis être REFUSÉ à la lecture : mesuré en direct
+    sur le CDN des liens nexa.st (7odxv0l067ka.net:8443), chaque edge tirée
+    (sous-domaine 643t8a / e8975o / 8z09jo…) exige OU refuse l'en-tête
+    Origin — aucun réglage d'en-têtes ne satisfait tout le monde, d'où des
+    « Échec de lecture » sans bascule : la bascule 3.7.22 ne voit qu'un
+    échec de résolution, pas un refus à la lecture. La sonde permet de
+    (a) réessayer sans Origin, (b) échouer proprement pour que la bascule
+    essaie le lien suivant, (c) distinguer le 404 « pas encore publié » d'un
+    vrai échec. Renvoie le code HTTP final, ou None si aucun pipe ou réseau
+    indisponible (on ne dégrade alors rien)."""
+    try:
+        u0, sep, hp = stream_url.partition('|')
+        if not sep or not hp:
+            return None
+        hh = dict(parse_qsl(hp))
+        hh.pop('verifypeer', None)  # directive Kodi, pas un en-tête HTTP
+        r = requests.get(u0, headers=hh, timeout=timeout, stream=True)
+        code = r.status_code
+        r.close()
+        return code
+    except Exception:
+        return None
+
+
+def _validate_stream_url(stream_url):
+    """v3.7.32 — valide le flux résolu : renvoie l'URL finale à jouer, ou
+    None quand le CDN a refusé la lecture (note posée dans _RES_NOTE pour
+    le message honnête de resolve2 et la bascule automatique).
+    200 -> tel quel ; 403 -> réessai SANS Origin (en gardant verifypeer pour
+    Kodi), sinon None ; 404 -> diffusion pas encore publiée -> None + note ;
+    sonde muette (réseau HS) ou pipe absent -> tel quel, on ne dégrade rien."""
+    try:
+        code = _probe_master(stream_url)
+        if code == 403:
+            u0, sep, hp = stream_url.partition('|')
+            if sep:
+                hh = dict(parse_qsl(hp))
+                hh.pop('Origin', None)  # verifypeer conservé : directive Kodi
+                probe_url = xbmc_curl_encode(u0, hh)
+                if _probe_master(probe_url) == 200:
+                    return probe_url
+            _RES_NOTE['code'] = 403
+            return None
+        if code == 404:
+            _RES_NOTE['code'] = 404
+            return None
+        return stream_url
+    except Exception:
+        return stream_url
+
+
 def _resolve2_impl(name, url, quiet=False):
     """v3.7.8 : extrait l'URL finale du flux et la RETOURNE (la lecture,
     elle, est faite par resolve2() qui affiche la roue d'attente pendant
@@ -2713,6 +2775,14 @@ def _resolve2_impl(name, url, quiet=False):
     else:
         stream_url = url
 
+    # v3.7.32 — VALIDATION DU FLUX AVANT LECTURE (voir _validate_stream_url) :
+    # un lien qui se résout mais dont le CDN refuse la lecture ne provoque
+    # plus d'« Échec de lecture » sec sans bascule ; le 404 « pas encore
+    # publié » reçoit un message dédié. Réseau HS : on ne dégrade rien.
+    stream_url = _validate_stream_url(stream_url)
+    if not stream_url:
+        return None
+
     # xbmc.log('STREAM: {}'.format(stream_url))
     return stream_url
 
@@ -2892,6 +2962,7 @@ def resolve2(name, url):
     links, idx = _parse_play_payload(url)
     auto_next = _auto_next() and len(links) > 1
     stream_url = ''
+    _RES_NOTE['code'] = None  # v3.7.32 — nouvelle lecture, nouvelle sonde
     if fastcache is not None:
         pre = fastcache.fget('res:' + links[idx], _RES_TTL)
         if pre:
@@ -2927,11 +2998,20 @@ def resolve2(name, url):
                     _remember_good_link(links, links[j])
                     break
                 pos += 1
+                # v3.7.32 — diffusion pas encore publiée (404 sur le master) :
+                # les AUTRES liens répondront pareil, pas de bascule inutile.
+                if _RES_NOTE.get('code') == 404:
+                    break
                 if not auto_next or tries >= 3 or pos >= len(order):
                     break
         finally:
             xbmc.executebuiltin('Dialog.Close(busydialognocancel)')
     if not stream_url:
+        # v3.7.32 — messages honnêtes selon le motif du dernier échec de sonde
+        if _RES_NOTE.get('code') == 404:
+            raise Exception(u'La diffusion n\'a pas encore commencé côté serveur — réessayez au coup d\'envoi.')
+        if _RES_NOTE.get('code') == 403:
+            raise Exception(u'Lecture refusée par le serveur du lien — la bascule automatique a essayé les autres serveurs.')
         raise Exception(u'Flux introuvable pour ce lien — réessayez ou choisissez un autre serveur.')
     liz = xbmcgui.ListItem(six.ensure_str(_plain(name), encoding='utf-8', errors='replace'))
     liz.setArt({'icon': ICON, 'thumb': ICON, 'poster': ICON, 'fanart': FANART})
