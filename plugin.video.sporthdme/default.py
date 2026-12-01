@@ -2260,7 +2260,13 @@ def _resolve2_impl(name, url, quiet=False):
     supprime tout accès à l'interface (notifications, fenêtres de debug) —
     un thread d'arrière-plan ne doit jamais toucher à l'écran."""
     stream_url = ''
-    ua_win = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/77.0.3865.120 Safari/537.36'
+    # v3.7.31 — UA navigateur modernisé : port du correctif FINAL du dépôt
+    # d'origine (bugatsinho 0.1.92 du 02/11, sa seule ligne changée entre la
+    # 0.1.91 et la 0.1.92) : Chrome/77 date de 2019 et les hébergeurs de flux
+    # (page ppcfg de l'iframe ET lecteur HLS final — le UA est aussi celui
+    # envoyé à Kodi pour la lecture) refusent désormais ce vieux
+    # fingerprint : « Échec de lecture » sur les liens pourtant résolus.
+    ua_win = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36'
     ua = 'Mozilla/5.0 (iPad; CPU OS 15_6_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6.1 Mobile/15E148 Safari/604.1'
 
     resolved = ['//dabac', '//sansat', '//istorm', '//zvision', '//glisco', '//bedsport', '//coolrea', '//evfancy',
@@ -2269,7 +2275,11 @@ def _resolve2_impl(name, url, quiet=False):
     log_info('RESOLVE-URL: {0}'.format(url))
 
     # NEW GLISCO/SANSAT BRANCH
-    if '//glisco' in url or '//sansat' in url or 'vertex' in url or 'nexa' in url or 'kora.st' in url:
+    # v3.7.31 — playfa.st ajouté : liens « oldLinks » déjà publiés par le
+    # guide lui-même (aucun lien ajouté) ; ils arrivaient jusque-là dans la
+    # branche générique qui n'extrait rien de ce format (api/player.php ->
+    # iframe matchli.st). Même schéma que vertex/nexa : même traitement.
+    if '//glisco' in url or '//sansat' in url or 'vertex' in url or 'nexa' in url or 'kora.st' in url or 'playfa' in url:
         if not quiet:
             Dialog.notification(NAME, u"[COLOR skyblue]Résolution du lien en cours…[/COLOR]", ICON, 2000, False)
         chan_id = url.split('id=')[-1]
@@ -2323,7 +2333,7 @@ def _resolve2_impl(name, url, quiet=False):
         import time as _time
         uri0 = urlparse(url)
         hosts = [uri0.netloc]
-        m = re.match(r'^(?:s\d+\.)?(nexa\.st|vertex\.st|kora\.st)$', uri0.netloc)
+        m = re.match(r'^(?:s\d+\.)?(nexa\.st|vertex\.st|kora\.st|playfa\.st)$', uri0.netloc)
         if m:
             base = m.group(1)
             for h in (base, 's2.' + base, 's1.' + base, 's3.' + base):
